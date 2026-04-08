@@ -1,0 +1,289 @@
+// REMAINING API ROUTES
+// Copy each section below into separate files as indicated
+
+// ============================================
+// app/api/transcribe/route.ts
+// ============================================
+
+import { NextRequest, NextResponse } from 'next/server';
+import { getServerSession } from 'next-auth';
+import { authOptions } from '@/app/api/auth/[...nextauth]/route';
+import { prisma } from '@/lib/prisma';
+import { transcribeAudio } from '@/lib/openrouter';
+import { join } from 'path';
+
+export async function POST(request: NextRequest) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
+    const { sermonId } = await request.json();
+
+    const sermon = await prisma.sermon.findFirst({
+      where: { id: sermonId, userId: (session.user as any).id },
+    });
+
+    if (!sermon) {
+      return NextResponse.json({ error: 'Sermon not found' }, { status: 404 });
+    }
+
+    // Update status
+    await prisma.sermon.update({
+      where: { id: sermonId },
+      data: { status: 'transcribing' },
+    });
+
+    // Get audio file path
+    const audioPath = join(process.cwd(), 'public', sermon.audioUrl);
+
+    // Transcribe audio
+    const transcription = await transcribeAudio(audioPath);
+
+    // Save transcription
+    await prisma.sermon.update({
+      where: { id: sermonId },
+      data: {
+        transcription,
+        status: 'transcribed',
+      },
+    });
+
+    return NextResponse.json({ success: true, sermonId });
+  } catch (error) {
+    console.error('Transcription error:', error);
+    return NextResponse.json({ error: 'Transcription failed' }, { status: 500 });
+  }
+}
+
+// ============================================
+// app/api/concepts/route.ts
+// ============================================
+
+import { NextRequest, NextResponse } from 'next/server';
+import { getServerSession } from 'next-auth';
+import { authOptions } from '@/app/api/auth/[...nextauth]/route';
+import { prisma } from '@/lib/prisma';
+import { generateConcepts } from '@/lib/openrouter';
+
+export async function POST(request: NextRequest) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
+    const { sermonId } = await request.json();
+
+    const sermon = await prisma.sermon.findFirst({
+      where: { id: sermonId, userId: (session.user as any).id },
+    });
+
+    if (!sermon || !sermon.transcription) {
+      return NextResponse.json({ error: 'Sermon or transcription not found' }, { status: 404 });
+    }
+
+    // Update status
+    await prisma.sermon.update({
+      where: { id: sermonId },
+      data: { status: 'analyzing' },
+    });
+
+    // Generate 3 concepts
+    const concepts = await generateConcepts(sermon.transcription);
+
+    // Save concepts to database
+    const createdConcepts = await Promise.all(
+      concepts.map((concept, index) =>
+        prisma.concept.create({
+          data: {
+            sermonId,
+            conceptNumber: index + 1,
+            title: concept.title,
+            description: concept.description,
+            targetAudience: concept.targetAudience,
+          },
+        })
+      )
+    );
+
+    // Update sermon status
+    await prisma.sermon.update({
+      where: { id: sermonId },
+      data: { status: 'concepts_ready' },
+    });
+
+    return NextResponse.json({ success: true, concepts: createdConcepts });
+  } catch (error) {
+    console.error('Concept generation error:', error);
+    return NextResponse.json({ error: 'Failed to generate concepts' }, { status: 500 });
+  }
+}
+
+export async function GET(request: NextRequest) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
+    const { searchParams } = new URL(request.url);
+    const sermonId = searchParams.get('sermonId');
+
+    if (!sermonId) {
+      return NextResponse.json({ error: 'Sermon ID required' }, { status: 400 });
+    }
+
+    const concepts = await prisma.concept.findMany({
+      where: { sermonId },
+    });
+
+    return NextResponse.json({ concepts });
+  } catch (error) {
+    console.error('Concept fetch error:', error);
+    return NextResponse.json({ error: 'Failed to fetch concepts' }, { status: 500 });
+  }
+}
+
+// ============================================
+// app/api/generate/route.ts
+// ============================================
+
+import { NextRequest, NextResponse } from 'next/server';
+import { getServerSession } from 'next-auth';
+import { authOptions } from '@/app/api/auth/[...nextauth]/route';
+import { prisma } from '@/lib/prisma';
+import { generateEbook } from '@/lib/openrouter';
+import { generateDocxEbook } from '@/lib/document';
+import { join } from 'path';
+import { mkdir } from 'fs/promises';
+
+export async function POST(request: NextRequest) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
+    const { conceptIds } = await request.json();
+
+    if (!conceptIds || conceptIds.length === 0) {
+      return NextResponse.json({ error: 'No concepts selected' }, { status: 400 });
+    }
+
+    const concepts = await prisma.concept.findMany({
+      where: { id: { in: conceptIds } },
+      include: { sermon: true },
+    });
+
+    if (concepts.length === 0) {
+      return NextResponse.json({ error: 'Concepts not found' }, { status: 404 });
+    }
+
+    const sermon = concepts[0].sermon;
+
+    if (!sermon.transcription) {
+      return NextResponse.json({ error: 'Transcription not found' }, { status: 404 });
+    }
+
+    // Update status
+    await prisma.sermon.update({
+      where: { id: sermon.id },
+      data: { status: 'generating' },
+    });
+
+    // Generate eBooks for each selected concept
+    const generatedEbooks = await Promise.all(
+      concepts.map(async (concept) => {
+        // Generate eBook content
+        const ebookData = await generateEbook(sermon.transcription!, {
+          title: concept.title,
+          description: concept.description,
+          targetAudience: concept.targetAudience,
+        });
+
+        // Create output directory
+        const outputDir = join(process.cwd(), 'public', 'uploads', 'outputs');
+        await mkdir(outputDir, { recursive: true });
+
+        // Generate filename
+        const sanitizedTitle = concept.title.replace(/[^a-z0-9]/gi, '_').toLowerCase();
+        const filename = `${Date.now()}_${sanitizedTitle}.docx`;
+        const filepath = join(outputDir, filename);
+
+        // Generate .docx file
+        await generateDocxEbook(
+          {
+            title: concept.title,
+            author: session.user.name || undefined,
+            chapters: ebookData.chapters,
+            scriptureReferences: ebookData.scriptureReferences,
+          },
+          filepath
+        );
+
+        // Save to database
+        const ebook = await prisma.ebook.create({
+          data: {
+            conceptId: concept.id,
+            sermonId: sermon.id,
+            userId: (session.user as any).id,
+            fileUrl: `/uploads/outputs/${filename}`,
+            fileName: filename,
+            fileFormat: 'docx',
+            chapterCount: ebookData.chapters.length,
+            expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // 30 days
+          },
+        });
+
+        return ebook;
+      })
+    );
+
+    // Update sermon status
+    await prisma.sermon.update({
+      where: { id: sermon.id },
+      data: { status: 'completed' },
+    });
+
+    return NextResponse.json({ success: true, ebooks: generatedEbooks });
+  } catch (error) {
+    console.error('eBook generation error:', error);
+    return NextResponse.json({ error: 'Failed to generate eBooks' }, { status: 500 });
+  }
+}
+
+// ============================================
+// app/api/sermons/route.ts
+// ============================================
+
+import { NextRequest, NextResponse } from 'next/server';
+import { getServerSession } from 'next-auth';
+import { authOptions } from '@/app/api/auth/[...nextauth]/route';
+import { prisma } from '@/lib/prisma';
+
+export async function GET(request: NextRequest) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
+    const sermons = await prisma.sermon.findMany({
+      where: { userId: (session.user as any).id },
+      orderBy: { createdAt: 'desc' },
+      include: {
+        concepts: true,
+        _count: {
+          select: { concepts: true },
+        },
+      },
+    });
+
+    return NextResponse.json({ sermons });
+  } catch (error) {
+    console.error('Sermons fetch error:', error);
+    return NextResponse.json({ error: 'Failed to fetch sermons' }, { status: 500 });
+  }
+}
